@@ -16,6 +16,17 @@ from scipy.ndimage import gaussian_filter
 import csv
 from collections import deque
 from torch.utils.tensorboard import SummaryWriter
+import os
+import glob
+
+def get_latest_checkpoint(ckpt_dir):
+    # Look for files like ckpt_epoch_XXXX.pt
+    files = glob.glob(os.path.join(ckpt_dir, "ckpt_epoch_*.pt"))
+    if not files:
+        return None
+    # Pick the most recently modified file
+    latest = max(files, key=os.path.getmtime)
+    return latest
 
 class LossLogger:
     def __init__(self, path, smooth=100):
@@ -86,7 +97,8 @@ except Exception:
     _HAS_TV = False
 
 from model import UNet, Diffusion
-from dataset_single_member import SingleMemberDataset, AllMembersDataset
+from dataset_single_member import SingleMemberDataset, AllMembersDataset,DistributedWeightedRandomSampler
+from dataset_single_member import DistributedWeightedRandomSampler, build_bsp_leaves_from_1d
 
 @torch.no_grad()
 def pick_mid_t(T):  # choose a representative diffusion step
@@ -1004,6 +1016,33 @@ def main(config: Dict[str, Any]):
         lat_name=data_cfg.get("lat_name"),
         lon_name=data_cfg.get("lon_name"),
     )
+    ds = AllMembersDataset(cond_np, tgt_np)  # covers all members every epoch
+    # Reduce (T,M,1,H,W) -> (T*M,) scalar per sample; use spatial mean.
+    # (If you prefer area-weighted mean, see note below.)
+    x = cond_np.mean(axis=(2, 3, 4)).reshape(-1).astype(np.float64)  # (T*M,)
+
+    # Build BSP leaves (adaptive splits at medians). Aim for ~150 leaves.
+    leaves = build_bsp_leaves_from_1d(x, target_leaves=150, min_leaf=8)
+
+    # Weight for each index i: 1 / size(leaf(i))  -> equal-probability leaves
+    leaf_sizes = np.zeros_like(x, dtype=np.int64)
+    for L in leaves:
+        leaf_sizes[L] = len(L)
+
+    w = torch.from_numpy((1.0 / leaf_sizes).astype(np.float64)).double()  # (len(ds),)
+
+    # Per-rank weighted sampler; each rank draws its own share with replacement.
+    world = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+    samples_per_rank = int(np.ceil(len(ds) / max(1, world)))
+
+    sampler = DistributedWeightedRandomSampler(
+        weights=w,
+        num_samples=samples_per_rank,
+        replacement=True,
+        base_seed=42
+    )
+    
+    
     print('init logger')
     log_csv = os.path.join(save_dir, "loss.csv")
     loss_logger = LossLogger(log_csv, smooth= train_cfg.get("smooth_steps", 100)) if get_rank()==0 else None
@@ -1013,7 +1052,7 @@ def main(config: Dict[str, Any]):
     #    member_mode=data_cfg.get("member_mode", "random"),
     #    fixed_member=data_cfg.get("fixed_member", 0)
     #)
-    ds = AllMembersDataset(cond_np, tgt_np)  # covers all members every epoch
+
 
     sampler = None
     if is_dist():
@@ -1021,12 +1060,12 @@ def main(config: Dict[str, Any]):
     print('init dataloader')
     dl = DataLoader(
         ds,
-        batch_size=train_cfg.get("batch_size", 2),          # this is PER-GPU batch size
-        shuffle=(sampler is None),                          # shuffle in sampler if distributed
+        batch_size=train_cfg.get("batch_size", 2),
+        shuffle=False,                # IMPORTANT: sampler provides randomness
         sampler=sampler,
         num_workers=train_cfg.get("num_workers", 0),
         pin_memory=True
-    )
+    )    
     if get_rank() == 0:
         print(f"[Data] cond shape: {cond_np.shape} (T,M,C,H,W)")
         print(f"[Data] tgt  shape: {tgt_np.shape}  (T,M,C,H,W)")
@@ -1075,10 +1114,11 @@ def main(config: Dict[str, Any]):
         )
     for epoch in range(start_epoch, num_epochs + 1):
         print("EPOCH: ",epoch)
-        if is_dist() and isinstance(dl.sampler, DistributedSampler):
-            dl.sampler.set_epoch(epoch)
+        #if is_dist() and isinstance(dl.sampler, DistributedSampler):
+        #    dl.sampler.set_epoch(epoch)
             
-        
+        if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)      
             
         loss_avg = train_one_epoch(
             diffusion, dl, optimizer, device, scaler,
@@ -1188,7 +1228,7 @@ default_config = {
         "dropout": 0.0
     },
     "train": {
-        "resume": "runs/exp3/checkpoints/ckpt_epoch_2140.pt",
+        "resume": get_latest_checkpoint("runs/exp3/checkpoints"),#"runs/exp3/checkpoints/ckpt_epoch_2140.pt",
         "xai": {
              "saliency": False,
              "counterfactual": {
